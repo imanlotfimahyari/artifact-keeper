@@ -1,0 +1,125 @@
+name: Conda slow upload proof (#6568)
+
+on:
+  push:
+    branches: [test/conda-upload-6568-proof]
+    paths: [.github/workflows/conda-slow-upload-proof.yml]
+
+permissions:
+  actions: read
+  contents: read
+  packages: read
+
+jobs:
+  slow-upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CI_RUN: '46201839753'
+      BACKEND_SHA: 94fae9c421b9da69111bd2efa9326701ca355036
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Load the exact-head backend image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh run view "$CI_RUN" --json headSha --jq .headSha)" = "$BACKEND_SHA"
+          export IMAGE_DIR="$RUNNER_TEMP/conda-image"
+          mkdir -p "$IMAGE_DIR"
+          for attempt in $(seq 1 160); do
+            if gh run download "$CI_RUN" --name backend-image --dir "$IMAGE_DIR" >"$RUNNER_TEMP/conda-download.log" 2>&1; then
+              break
+            fi
+            if [ "$(gh run view "$CI_RUN" --json status --jq .status)" = completed ]; then
+              cat "$RUNNER_TEMP/conda-download.log"
+              exit 1
+            fi
+            sleep 30
+          done
+          test -s "$IMAGE_DIR/backend-image.tar.gz"
+          gunzip -c "$IMAGE_DIR/backend-image.tar.gz" | docker load
+          docker tag artifact-keeper-backend:pr-test artifact-keeper-backend:test
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Deploy, throttle a valid package upload, and verify its bytes
+        run: |
+          set -euo pipefail
+          export AK_TEST_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$AK_TEST_ADMIN_PASSWORD"
+          cat > "$RUNNER_TEMP/conda-compose.yml" <<'YAML'
+          services:
+            backend:
+              environment:
+                ADMIN_PASSWORD: "${AK_TEST_ADMIN_PASSWORD}"
+                GLOBAL_REQUEST_TIMEOUT_SECS: "1"
+                UPLOAD_PROGRESS_WINDOW_SECS: "4"
+                UPLOAD_MIN_PROGRESS_BYTES: "64"
+                RATE_LIMIT_ENABLED: "false"
+                QUARANTINE_ENABLED: "false"
+              ports:
+                - "127.0.0.1:18080:8080"
+          YAML
+          docker compose -f docker-compose.test.yml -f "$RUNNER_TEMP/conda-compose.yml" up --wait --wait-timeout 150 --no-build backend
+          base_url=http://127.0.0.1:18080
+          access_token="$(jq -nc --arg p "$AK_TEST_ADMIN_PASSWORD" '{username:"admin",password:$p}' |
+            curl -fsS "$base_url/api/v1/auth/login" -H 'Content-Type: application/json' --data-binary @- |
+            jq -er '.access_token')"
+          echo "::add-mask::$access_token"
+          curl -fsS "$base_url/api/v1/repositories" -H "Authorization: Bearer $access_token" -H 'Content-Type: application/json' \
+            -d '{"key":"slow-upload","name":"Slow upload","format":"conda","repo_type":"local","is_public":true}' >/dev/null
+
+          pkg="$RUNNER_TEMP/slow-demo-1.0-0.tar.bz2"
+          python3 - "$pkg" <<'PY'
+          import io
+          import json
+          import random
+          import sys
+          import tarfile
+
+          with tarfile.open(sys.argv[1], "w:bz2") as archive:
+              files = {
+                  "info/index.json": json.dumps({
+                      "name": "slow-demo", "version": "1.0", "build": "0",
+                      "build_number": 0, "subdir": "noarch", "noarch": "generic",
+                      "depends": [], "license": "MIT",
+                  }).encode(),
+                  "info/files": b"share/demo.bin\n",
+                  "share/demo.bin": random.Random(6568).randbytes(1024),
+              }
+              for name, data in files.items():
+                  entry = tarfile.TarInfo(name)
+                  entry.size = len(data)
+                  archive.addfile(entry, io.BytesIO(data))
+          PY
+
+          path="$base_url/conda/slow-upload/noarch/$(basename "$pkg")"
+          result="$(curl -sS --max-time 30 --limit-rate 256 -H 'Expect:' -o "$RUNNER_TEMP/conda-response" \
+            -w '%{http_code} %{time_total}' -H "Authorization: Bearer $access_token" -X PUT --data-binary "@$pkg" "$path")"
+          read -r status elapsed <<< "$result"
+          printf 'Slow package PUT: HTTP %s, %s s (global timeout 1 s)\n' "$status" "$elapsed"
+          test "$status" = 201
+          awk -v elapsed="$elapsed" 'BEGIN { exit !(elapsed > 1) }'
+          curl -fsS "$path" -o "$RUNNER_TEMP/conda-downloaded"
+          cmp "$pkg" "$RUNNER_TEMP/conda-downloaded"
+          echo "Downloaded archive matches the upload."
+
+          AK_TEST_BEARER="$access_token" python3 - <<'PY'
+          import http.client
+          from contextlib import closing
+          import os
+
+          with closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=15)) as conn:
+              conn.putrequest("PUT", "/conda/slow-upload/noarch/stalled-1.0-0.tar.bz2")
+              conn.putheader("Authorization", "Bearer " + os.environ["AK_TEST_BEARER"])
+              conn.putheader("Content-Length", "2048")
+              conn.endheaders(b"x")
+              response = conn.getresponse()
+              print(f"Stalled package PUT: HTTP {response.status}")
+              assert response.status == 408
+          PY
+      - name: Remove the test stack
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/conda-compose.yml" ]; then
+            docker compose -f docker-compose.test.yml -f "$RUNNER_TEMP/conda-compose.yml" down -v --remove-orphans
+          fi
