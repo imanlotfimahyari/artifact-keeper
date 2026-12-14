@@ -963,9 +963,11 @@ jobs:
           go version
           cc --version | head -1
 
-      - name: Check the FIPS dependency graph
+      - name: Check the FIPS dependency graph and module pin
         if: matrix.shard == 'router'
-        run: ./scripts/ci/check-fips-dependency-graph.sh
+        run: |
+          ./scripts/ci/check-fips-dependency-graph.sh
+          ./scripts/ci/check-fips-module-manifest.sh
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

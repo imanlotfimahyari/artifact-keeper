@@ -1,0 +1,7 @@
+# The AWS-LC crates selected by the opt-in FIPS preview. Update the pins
+# with the lockfile when the resolved module changes.
+[module]
+name = "AWS-LC FIPS"
+aws_lc_rs = "1.18.1"
+aws_lc_fips_sys = "0.14.2"
+cmvp_certificate = "pending verification"
