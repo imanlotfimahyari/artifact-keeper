@@ -42,7 +42,7 @@ jobs:
           sed -n '/^pub(crate) fn tar_workspace_capped(/,/^}/p' client.rs >>src/main.rs
           cargo build -q
           mkdir workspace
-          for size in 32 256; do
+          for size in 32 128 256; do
             dd if=/dev/zero of=workspace/data bs=1M count=$size status=none
             /usr/bin/time -f "workspace=$size MiB peak_rss=%M KiB" target/debug/tarbench
           done
