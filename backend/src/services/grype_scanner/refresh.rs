@@ -35,8 +35,12 @@ fn schedule(
 /// Called once at startup. No new work, probes or downloads by default.
 pub fn spawn_grype_db_refresh(queue: bool, worker: bool) {
     let interval = match schedule(
-        std::env::var("GRYPE_DB_BACKGROUND_UPDATE_ENABLED").ok().as_deref(),
-        std::env::var("GRYPE_DB_BACKGROUND_UPDATE_INTERVAL_SECS").ok().as_deref(),
+        std::env::var("GRYPE_DB_BACKGROUND_UPDATE_ENABLED")
+            .ok()
+            .as_deref(),
+        std::env::var("GRYPE_DB_BACKGROUND_UPDATE_INTERVAL_SECS")
+            .ok()
+            .as_deref(),
         queue,
         worker,
     ) {
@@ -51,7 +55,10 @@ pub fn spawn_grype_db_refresh(queue: bool, worker: bool) {
         warn!("Grype DB refresh requested but grype is absent; use the scanner image");
         return;
     };
-    let Some((_, root)) = grype_db_env().into_iter().find(|(k, _)| *k == "GRYPE_DB_CACHE_DIR") else {
+    let Some((_, root)) = grype_db_env()
+        .into_iter()
+        .find(|(k, _)| *k == "GRYPE_DB_CACHE_DIR")
+    else {
         warn!("Set GRYPE_DB_CACHE_DIR to a private writable cache to enable Grype DB refresh");
         return;
     };
@@ -90,13 +97,25 @@ async fn run(binary: &Path, root: &Path, args: &[&str], budget: Duration) -> Res
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = timeout(budget, command.output()).await.context("Grype timed out")??;
-    ensure!(output.status.success(), "Grype exited with {}", output.status);
+    let output = timeout(budget, command.output())
+        .await
+        .context("Grype timed out")??;
+    ensure!(
+        output.status.success(),
+        "Grype exited with {}",
+        output.status
+    );
     Ok(String::from_utf8(output.stdout)?)
 }
 
 async fn build(binary: &Path, root: &Path) -> Result<DateTime<Utc>> {
-    let raw = run(binary, root, &["db", "status", "-o", "json"], GRYPE_DB_STATUS_TIMEOUT).await?;
+    let raw = run(
+        binary,
+        root,
+        &["db", "status", "-o", "json"],
+        GRYPE_DB_STATUS_TIMEOUT,
+    )
+    .await?;
     let status: serde_json::Value = serde_json::from_str(&raw)?;
     ensure!(status["valid"] == true, "invalid Grype database");
     let file = root.join("6/vulnerability.db");
@@ -112,21 +131,32 @@ async fn build(binary: &Path, root: &Path) -> Result<DateTime<Utc>> {
 }
 
 async fn refresh(binary: &Path, root: &Path, live: &RwLock<u64>) -> Result<bool> {
-    let root = root.canonicalize().context("GRYPE_DB_CACHE_DIR must exist")?;
+    let root = root
+        .canonicalize()
+        .context("GRYPE_DB_CACHE_DIR must exist")?;
     let stage = tempfile::Builder::new()
         .prefix(".ak-grype-")
         .tempdir_in(&root)
         .context("GRYPE_DB_CACHE_DIR must be writable")?;
     // The pinned Grype release stores the DB and its metadata under 6/.
     // Switch that directory so the cache root can itself be a volume mount.
-    run(binary, stage.path(), &["db", "update"], Duration::from_secs(600))
+    run(
+        binary,
+        stage.path(),
+        &["db", "update"],
+        Duration::from_secs(600),
+    )
+    .await
+    .context("staged grype db update failed")?;
+    let candidate = build(binary, stage.path())
         .await
-        .context("staged grype db update failed")?;
-    let candidate = build(binary, stage.path()).await.context("invalid staged DB")?;
+        .context("invalid staged DB")?;
     let current = root.join("6");
     {
         let _reader = live.read().await;
-        if current.try_exists()? && build(binary, &root).await.context("checking current DB")? >= candidate {
+        if current.try_exists()?
+            && build(binary, &root).await.context("checking current DB")? >= candidate
+        {
             return Ok(false);
         }
     }
@@ -134,7 +164,11 @@ async fn refresh(binary: &Path, root: &Path, live: &RwLock<u64>) -> Result<bool>
     // One writer per cache. No await between the two renames, rollback and
     // generation change: cancellation cannot interrupt this critical section.
     let mut generation = live.write().await;
-    activate(&current, &stage.path().join("6"), &root.join(".ak-grype-previous"))?;
+    activate(
+        &current,
+        &stage.path().join("6"),
+        &root.join(".ak-grype-previous"),
+    )?;
     *generation += 1;
     drop(generation);
     let previous = root.join(".ak-grype-previous");
@@ -148,7 +182,10 @@ async fn refresh(binary: &Path, root: &Path, live: &RwLock<u64>) -> Result<bool>
 
 fn activate(current: &Path, candidate: &Path, previous: &Path) -> Result<()> {
     // Never let TempDir cleanup delete the only good copy after a failed rollback.
-    ensure!(!previous.try_exists()?, "previous Grype DB retained; inspect .ak-grype-previous");
+    ensure!(
+        !previous.try_exists()?,
+        "previous Grype DB retained; inspect .ak-grype-previous"
+    );
     let replacing = current.try_exists()?;
     if replacing {
         fs::rename(current, previous).context("moving current Grype DB aside")?;
@@ -255,7 +292,10 @@ esac
             assert!(!refresh(&bin, root, &live).await.unwrap());
         }
         assert_eq!(*live.read().await, 0);
-        assert_eq!(fs::read(root.join("6/vulnerability.db")).unwrap(), b"2026-01-02");
+        assert_eq!(
+            fs::read(root.join("6/vulnerability.db")).unwrap(),
+            b"2026-01-02"
+        );
         assert_eq!(fs::read_dir(root).unwrap().count(), 3);
     }
 
@@ -268,7 +308,9 @@ esac
         let live = RwLock::new(0);
         let scanner = GrypeScanner::new(String::new());
         let old = scanner.probes(0);
-        old.build.set_with_age(Some("old".into()), Duration::ZERO).await;
+        old.build
+            .set_with_age(Some("old".into()), Duration::ZERO)
+            .await;
         *old.last_build.lock().unwrap() = Some("old".into());
         old.status.provenance(async { None }).await;
         fs::write(root.join("next"), "2026-01-03").unwrap();
@@ -285,10 +327,16 @@ esac
                 }
             }) => assert!(live.try_read().is_err()),
         }
-        assert_eq!(fs::read(root.join("6/vulnerability.db")).unwrap(), b"2026-01-02");
+        assert_eq!(
+            fs::read(root.join("6/vulnerability.db")).unwrap(),
+            b"2026-01-02"
+        );
         drop(reader);
         assert!(pending.await.unwrap());
-        assert_eq!(fs::read(root.join("6/vulnerability.db")).unwrap(), b"2026-01-03");
+        assert_eq!(
+            fs::read(root.join("6/vulnerability.db")).unwrap(),
+            b"2026-01-03"
+        );
         let new = scanner.probes(*live.read().await);
         assert_eq!(new.build.peek().await, None);
         assert_eq!(*new.last_build.lock().unwrap(), None);
