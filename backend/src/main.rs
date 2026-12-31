@@ -971,6 +971,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         }
     }
 
+    artifact_keeper_backend::services::grype_scanner::spawn_grype_db_refresh(
+        config.scan_queue_enabled,
+        config.scan_worker_enabled,
+    );
+
     let scheduler_storage = primary_storage.clone();
     let mut app_state = match plugin_services {
         Some((plugin_registry, wasm_plugin_service)) => api::AppState::with_wasm_plugins(

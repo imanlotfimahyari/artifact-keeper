@@ -752,15 +752,8 @@ pub struct GrypeScanner {
     /// does not pay an extra subprocess; failed probes expire after 60s so
     /// the field starts populating once the binary becomes available.
     cached_version: VersionCache,
-    /// CVE-DB build date from `grype db status`, e.g. `2026-08-10`, cached on
-    /// the same TTLs as [`Self::cached_version`] but apart from it: a failed
-    /// DB probe is retried after 60s instead of pinning a token without the
-    /// date for an hour.
-    cached_db_build: VersionCache,
-    /// The last DB build date a probe returned, so a failed probe does not
-    /// drop the date from the version token (see [`remember_db_build`]).
-    last_db_build: std::sync::Mutex<Option<String>>,
-    cached_db_status: GrypeDbStatusCache,
+    // Each scanner instance drops both DB probes together after activation.
+    db_probes: std::sync::Mutex<Arc<DbProbes>>,
     /// Optional token minter for private-repo registry pulls (#2093). When
     /// wired, a registry-mode scan of a known repository injects a short-lived,
     /// single-repo-scoped JWT into grype's child process via
@@ -774,6 +767,17 @@ pub struct GrypeScanner {
     /// The grype executable found on `PATH` at construction. `None` means no
     /// grype process is ever started.
     binary: Option<PathBuf>,
+}
+
+mod refresh;
+pub use refresh::spawn_grype_db_refresh;
+
+#[derive(Default)]
+struct DbProbes {
+    generation: u64,
+    build: VersionCache,
+    last_build: std::sync::Mutex<Option<String>>,
+    status: GrypeDbStatusCache,
 }
 
 struct LocalOciBlob {
@@ -1172,8 +1176,8 @@ fn resolve_grype_db_cache_dir(
 /// is also remembered, or the last one remembered when the probe failed.
 ///
 /// With `GRYPE_DB_AUTO_UPDATE=false` the database changes only through an
-/// image or an operator import, so the last date is still the right one while
-/// the probe is retried. `None` only when no probe in this process has
+/// image, operator import or background activation. Within a generation,
+/// keep the last date while retrying. `None` only when no probe has
 /// returned a date.
 fn remember_db_build(
     last: &std::sync::Mutex<Option<String>>,
@@ -1195,13 +1199,22 @@ fn remember_db_build(
 }
 
 impl GrypeScanner {
+    fn probes(&self, generation: u64) -> Arc<DbProbes> {
+        let mut probes = self.db_probes.lock().unwrap_or_else(|e| e.into_inner());
+        if probes.generation != generation {
+            *probes = Arc::new(DbProbes {
+                generation,
+                ..Default::default()
+            });
+        }
+        Arc::clone(&probes)
+    }
+
     pub fn new(scan_workspace: String) -> Self {
         Self {
             scan_workspace,
             cached_version: VersionCache::new(),
-            cached_db_build: VersionCache::new(),
-            last_db_build: std::sync::Mutex::new(None),
-            cached_db_status: GrypeDbStatusCache::default(),
+            db_probes: Default::default(),
             auth: None,
             scan_identity: None,
             scan_token_ttl_seconds: 300,
@@ -1724,6 +1737,7 @@ impl GrypeScanner {
         auth_env: &[(&'static str, String)],
         excludes: &[&str],
     ) -> Result<GrypeRun> {
+        let _database = refresh::LIVE.read().await;
         let mut command = tokio::process::Command::new(self.installed_binary()?);
         // `tokio::process::Command` defaults `kill_on_drop` to `false`. This
         // spawn runs inside a caller-supplied `tokio::time::timeout` (the
@@ -2273,7 +2287,9 @@ impl Scanner for GrypeScanner {
             format_grype_version(&raw)
         })
         .await?;
-        let probed = cached_cli_version(&self.cached_db_build, || async {
+        let database = refresh::LIVE.read().await;
+        let probes = self.probes(*database);
+        let probed = cached_cli_version(&probes.build, || async {
             let status = crate::services::scanner_service::capture_cli_output_with_env(
                 &binary,
                 &["db", "status"],
@@ -2283,7 +2299,7 @@ impl Scanner for GrypeScanner {
             crate::services::scanner_service::format_grype_db_build(&status)
         })
         .await;
-        let db_build = remember_db_build(&self.last_db_build, probed);
+        let db_build = remember_db_build(&probes.last_build, probed);
         Some(crate::services::scanner_service::compose_scanner_version(
             cli, db_build,
         ))
@@ -2297,7 +2313,9 @@ impl Scanner for GrypeScanner {
         let binary = self.probe_binary()?;
         use crate::services::scanner_service::capture_cli_output_with_timeout;
 
-        self.cached_db_status
+        let database = refresh::LIVE.read().await;
+        self.probes(*database)
+            .status
             .provenance(async {
                 let env = grype_db_env();
                 match capture_cli_output_with_timeout(
@@ -6102,7 +6120,8 @@ mod tests {
             .set_with_age(Some("grype-0.121.3".to_string()), expired)
             .await;
         scanner
-            .cached_db_build
+            .probes(0)
+            .build
             .set_with_age(Some("2026-12-11".to_string()), expired)
             .await;
         assert_eq!(
@@ -6111,7 +6130,7 @@ mod tests {
             "a failed DB probe keeps the last date"
         );
         assert_eq!(
-            scanner.cached_db_build.peek().await,
+            scanner.probes(0).build.peek().await,
             Some(None),
             "the failed probe is cached as a miss, so it is retried after the miss TTL"
         );
@@ -6119,12 +6138,13 @@ mod tests {
         // A process that never got a date reports the bare CLI token.
         let cold = GrypeScanner::new(ws).with_binary(Some(fake));
         assert_eq!(cold.version().await.as_deref(), Some("grype-0.121.3"));
-        assert_eq!(cold.cached_db_build.peek().await, Some(None));
+        assert_eq!(cold.probes(0).build.peek().await, Some(None));
 
         // Once the DB probe works again, the next probe after the miss TTL
         // restores the date.
         std::fs::remove_file(&db_down).expect("remove db-down marker");
-        cold.cached_db_build
+        cold.probes(0)
+            .build
             .set_with_age(None, VERSION_CACHE_MISS_TTL + Duration::from_secs(1))
             .await;
         assert_eq!(
