@@ -82,6 +82,10 @@ pub struct HealthResponse {
     /// changes `status`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crypto: Option<crate::services::crypto_report::CryptoReport>,
+    /// Per-replica HTTP trust snapshot, only with EXPOSE_DETAILED_HEALTH.
+    /// Informational only. This field never changes readiness or status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_ca: Option<crate::services::http_client::CustomCaStatus>,
 }
 
 /// One storage backend that was configured but skipped at startup (#4530).
@@ -575,6 +579,9 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
         commit,
         dirty,
         skipped_storage_backends,
+        custom_ca: crate::services::http_client::custom_ca_status(
+            state.config.expose_detailed_health,
+        ),
         crypto: Some(
             crate::services::crypto_report::report(state.config.expose_detailed_health).await,
         ),
@@ -1596,7 +1603,8 @@ pub async fn memory_stats() -> impl IntoResponse {
         DependencyStatus,
         SkippedStorageBackend,
         crate::services::crypto_report::CryptoReport,
-        crate::services::crypto_report::TlsPath
+        crate::services::crypto_report::TlsPath,
+        crate::services::http_client::CustomCaStatus
     ))
 )]
 pub struct HealthApiDoc;
@@ -1945,6 +1953,7 @@ mod tests {
             dirty,
             skipped_storage_backends: Vec::new(),
             crypto: None,
+            custom_ca: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"status\":\"healthy\""));
@@ -1953,6 +1962,7 @@ mod tests {
         assert!(!json.contains("\"db_pool\""));
         assert!(!json.contains("\"commit\""));
         assert!(!json.contains("\"dirty\""));
+        assert!(!json.contains("\"custom_ca\""));
     }
 
     #[test]
@@ -1976,6 +1986,7 @@ mod tests {
             dirty: None,
             skipped_storage_backends: Vec::new(),
             crypto: None,
+            custom_ca: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2010,6 +2021,7 @@ mod tests {
             dirty: None,
             skipped_storage_backends: Vec::new(),
             crypto: None,
+            custom_ca: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2034,6 +2046,7 @@ mod tests {
             dirty: None,
             skipped_storage_backends: Vec::new(),
             crypto: None,
+            custom_ca: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2078,6 +2091,7 @@ mod tests {
             dirty: None,
             skipped_storage_backends: Vec::new(),
             crypto: None,
+            custom_ca: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2637,6 +2651,7 @@ mod tests {
             dirty: None,
             skipped_storage_backends: entries,
             crypto: None,
+            custom_ca: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(
@@ -2680,6 +2695,7 @@ mod tests {
             dirty: None,
             skipped_storage_backends: entries,
             crypto: None,
+            custom_ca: None,
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"skipped_storage_backends\""));
@@ -2715,6 +2731,7 @@ mod tests {
             dirty: Some(true),
             skipped_storage_backends: Vec::new(),
             crypto: None,
+            custom_ca: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2740,6 +2757,7 @@ mod tests {
             dirty: None,
             skipped_storage_backends: Vec::new(),
             crypto: None,
+            custom_ca: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();

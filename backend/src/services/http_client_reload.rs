@@ -102,6 +102,29 @@ struct TrustState {
     last_error: Option<(&'static str, Instant)>,
 }
 
+/// Diagnostic snapshot of the custom trust used by shared HTTP clients.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CustomCaStatus {
+    /// Lowercase SHA-256 of the last accepted file, if any.
+    pub active_sha256: Option<String>,
+    /// Fixed failure category since the last successful read, if any.
+    pub last_reload_error: Option<&'static str>,
+}
+
+/// Health probes must never create a manager, open a file or wait on initial I/O.
+pub(crate) fn custom_ca_status(detailed: bool) -> Option<CustomCaStatus> {
+    if !detailed {
+        return None;
+    }
+    status_for_path(custom_ca_path()?)
+}
+
+fn status_for_path(path: PathBuf) -> Option<CustomCaStatus> {
+    let registry = MANAGERS.get()?.try_lock().ok()?;
+    let manager = registry.iter().find(|manager| manager.path == path)?;
+    manager.status()
+}
+
 struct TrustManager {
     path: PathBuf,
     // Serialize registrations and refreshes, without blocking requests while
@@ -111,6 +134,14 @@ struct TrustManager {
 }
 
 impl TrustManager {
+    fn status(&self) -> Option<CustomCaStatus> {
+        let state = self.state.try_read().ok()?;
+        Some(CustomCaStatus {
+            active_sha256: state.bundle.digest.map(hex::encode),
+            last_reload_error: state.last_error.map(|(reason, _)| reason),
+        })
+    }
+
     fn new(path: PathBuf) -> Self {
         let manager = Self {
             path,

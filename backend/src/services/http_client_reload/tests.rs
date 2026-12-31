@@ -879,3 +879,36 @@ fn revision_logs_report_activations_and_throttle_unchanged_failures() {
     assert!(!logs.contains(path.to_str().unwrap()));
     assert!(!logs.contains("BEGIN CERTIFICATE"));
 }
+
+#[test]
+fn custom_ca_status_reports_only_active_bytes_and_sanitized_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.pem");
+    assert!(custom_ca_status(false).is_none());
+    assert!(status_for_path(path.clone()).is_none());
+    let manager = manager(path.clone());
+    let status = || manager.status().unwrap();
+    assert!(status().active_sha256.is_none());
+    assert_eq!(status().last_reload_error, Some("cannot open bundle"));
+
+    let ca = TestCa::new();
+    let hash = hex::encode(digest::sha256(ca.pem.as_bytes()));
+    publish(&path, &ca.pem);
+    manager.refresh();
+    assert_eq!(status().active_sha256.as_ref(), Some(&hash));
+    assert!(status().last_reload_error.is_none());
+
+    publish(&path, "invalid");
+    manager.refresh();
+    let failed = serde_json::to_value(status()).unwrap();
+    assert_eq!(
+        failed,
+        serde_json::json!({
+            "active_sha256": hash,
+            "last_reload_error": "bundle contains no certificates"
+        })
+    );
+    publish(&path, &ca.pem);
+    manager.refresh();
+    assert!(status().last_reload_error.is_none());
+}

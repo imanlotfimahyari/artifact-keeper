@@ -77,6 +77,20 @@ the worker. Deployments that require a private CA from the first request
 should publish and validate it before backend startup and gate readiness on
 connectivity to the required service.
 
+## Checking each replica
+
+On a restricted diagnostics endpoint with `EXPOSE_DETAILED_HEALTH=true`,
+compare `/healthz` → `custom_ca.active_sha256` with the SHA-256 of the exact
+published file on each replica. The value is null until a file is accepted.
+A rejected update leaves that digest unchanged and sets `last_reload_error`
+to a fixed category. A successful read of the active file clears the error.
+
+The object is hidden by default. It can also be absent before first use or
+while the snapshot is busy. Retry an absent snapshot and check the revision
+logs before assuming a rotation succeeded. These fields do not affect
+readiness. Detailed health is unauthenticated and exposes other diagnostics,
+so keep it off on public endpoints.
+
 ## Mounts and other TLS consumers
 
 Mount the directory containing the bundle, or use a projected volume that

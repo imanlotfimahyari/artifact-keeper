@@ -7,9 +7,10 @@
 //! consistently across the application. Use the explicit reloadable builders
 //! for pools that are retained beyond a single operation.
 
+pub(crate) use super::http_client_reload::custom_ca_status;
 use super::http_client_reload::ClientBuilder;
 pub use super::http_client_reload::{
-    Client as ReloadableClient, ClientBuilder as ReloadableClientBuilder,
+    Client as ReloadableClient, ClientBuilder as ReloadableClientBuilder, CustomCaStatus,
 };
 use reqwest::redirect::Policy;
 use std::time::Duration;
