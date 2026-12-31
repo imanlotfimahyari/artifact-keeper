@@ -31,8 +31,11 @@ trial() {
             printf "%s count=%d p99_ms=%.3f\n", mode, NR, a[int(NR*0.99+0.999)]/1000
         }'
 }
-trial baseline_sync on
-trial baseline_async off
+case "${BASELINE_ORDER:-sync-first}" in
+    sync-first) trial baseline_sync on; trial baseline_async off ;;
+    async-first) trial baseline_async off; trial baseline_sync on ;;
+    *) echo "Invalid BASELINE_ORDER" >&2; exit 1 ;;
+esac
 sql -f prototype.sql
 trial delta_sync on
 sql <<'SQL'
@@ -46,6 +49,21 @@ DO $$ BEGIN
         RAISE EXCEPTION 'rollback lost deltas';
     END IF;
 END $$;
+-- A missing target must abort rather than consume any charge.
+BEGIN;
+DELETE FROM repository_usage_ledger WHERE repository_id = md5('bench')::uuid;
+DO $$ BEGIN
+    BEGIN
+        PERFORM fold_proxy_usage();
+        RAISE EXCEPTION 'expected fold to reject a missing ledger base';
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'ledger base missing or out of sync' THEN RAISE; END IF;
+    END;
+    IF (SELECT count(*) FROM proxy_usage_deltas) <> 1024 THEN
+        RAISE EXCEPTION 'failed fold lost deltas';
+    END IF;
+END $$;
+ROLLBACK;
 UPDATE proxy_cache_artifacts SET size_bytes = 100;
 SELECT check_proxy_usage();
 SELECT fold_proxy_usage();
